@@ -34,6 +34,10 @@ opens a chat or mail to each in one click.
    faction counts) and click **Start Scan**.
 6. Each target card has **Chat** and **Mail**. Either one opens the message and
    moves the player to **Contacted**.
+7. **Leader warning:** cards turn red, with a "Strong leader" banner, when the target's
+   faction leader is above **Warn if Leader Lvl > / NW >** (default level 90 / $15b;
+   0 switches a limit off). The leader is looked up once per faction (1–2 API calls,
+   cached for 3 days). Older cards show a **Check leader** button instead.
 
 A scan can be paused, or interrupted by a reload or the daily API limit. **Resume
 Run** continues where it stopped. **New Run** rebuilds the faction list from the

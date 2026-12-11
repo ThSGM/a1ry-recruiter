@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         a1ry Faction Recruit
 // @namespace    https://www.torn.com/
-// @version      1.0.0
+// @version      1.1.0
 // @description  Find faction recruits in Hall of Fame ranked factions (Platinum to Bronze) by playtime, xanax, travel and networth, contact at most N per faction, and chat / mail them in one click.
 // @author       a1ry [3583932]
 // @license      MIT
@@ -40,6 +40,9 @@
  *  5. Survivors: personalstats now and PERIOD days ago (2 calls). Networth range, and
  *     playtime / xanax / trips abroad per day strictly above their thresholds (0 = off).
  *     Players who fail are remembered for "Recheck after" days so reruns don't pay again.
+ *  6. Faction leader warning: when a faction gives its first target, its leader's level (free, from
+ *     the members list) and networth (1 call) are cached for 3 days. Cards get a red banner when the
+ *     leader is above the "Warn if Leader Lvl > / NW >" limits; the limits are applied live.
  *
  * A run (the list of factions to scan) is saved, so Pause, a page reload or the daily API
  * limit never loses progress: Start resumes it. "New Run" rebuilds it from the current settings.
@@ -71,11 +74,13 @@
     API_TIMESTAMPS: STORAGE_PREFIX + 'api_timestamps',
     HOF: STORAGE_PREFIX + 'hof_cache',
     SNAPSHOT: STORAGE_PREFIX + 'snapshot_cache',
-    RUN: STORAGE_PREFIX + 'run_state'
+    RUN: STORAGE_PREFIX + 'run_state',
+    LEADERS: STORAGE_PREFIX + 'leader_cache'
   };
 
   const API_COMMENT = 'a1ryFacRecruit';
   const HOF_TTL_MS = 3 * 86400000;
+  const LEADER_TTL_MS = 3 * 86400000;
   const MAX_PARALLEL_OWNERS = 8;
   const PAGE_SIZE = 100;
 
@@ -132,6 +137,8 @@
     stopCandidateCount: 30,               // stop when the target list holds this many; 0 = no limit
     cooldownDays: 90,
     recheckDays: 14,                      // players who failed the stats checks are skipped this long
+    leaderWarnLevel: 90,                  // warn on a card if its faction leader's level is above this; 0 = off
+    leaderWarnNetworth: 15000000000,      // ...or the leader's networth is above this; 0 = off
     // Plumbing
     scanDelayMs: 650,                     // minimum gap between two calls of the same key owner
     maxCallsPerMinute: 90,                // per key OWNER (Torn: 100)
@@ -159,6 +166,7 @@
   let scanLogs = GM_getValue(KEYS.LOGS, []) || [];
   let hofCache = GM_getValue(KEYS.HOF, null);                   // {fetchedAt, factions: [{place, position, id, name, rank, members, respect}]}
   let runState = GM_getValue(KEYS.RUN, null);                   // {createdAt, desc, queue: [...], done: {factionId: found}, finishedAt}
+  let leaderCache = GM_getValue(KEYS.LEADERS, {}) || {};        // {factionId: {id, name, level, networth, ts}}
   let snapshotMem = null;                                       // {key, nowDate, oldDate, days, map: Map(id -> minutes/day)}
 
   // Runtime scan state
@@ -187,6 +195,12 @@
   function saveTargets() { GM_setValue(KEYS.TARGETS, targets); }
   function saveApiKeys() { GM_setValue(KEYS.API_KEYS, apiKeys); }
   function saveRun() { GM_setValue(KEYS.RUN, runState); }
+
+  function saveLeaders() {
+    const now = Date.now();
+    Object.keys(leaderCache).forEach(fid => { if (!leaderCache[fid] || now - (leaderCache[fid].ts || 0) > LEADER_TTL_MS * 3) delete leaderCache[fid]; });
+    GM_setValue(KEYS.LEADERS, leaderCache);
+  }
 
   function saveChecked() {
     const maxAge = Math.max(1, Number(settings.recheckDays) || 14) * 86400000;
@@ -1055,6 +1069,72 @@
     updateProgressBar();
   }
 
+  // =========================================================================
+  // FACTION LEADER WARNING
+  // =========================================================================
+  function leaderFresh(fid) {
+    const l = leaderCache[fid];
+    return !!(l && Date.now() - (l.ts || 0) < LEADER_TTL_MS);
+  }
+
+  /**
+   * Leader's name, level (from the members list, free) and networth (1 personalstats call), cached
+   * per faction for 3 days. The leader is the member whose position is "Leader"; if none is, the
+   * leader_id from /faction/basic (1 call) is looked up in the list. members: the faction's member
+   * list if already fetched, else it is fetched (1 call).
+   */
+  async function ensureLeader(fid, members) {
+    if (leaderFresh(fid)) return leaderCache[fid];
+    if (!members) {
+      const d = await apiGet(`/v2/faction/${fid}/members`);
+      members = Array.isArray(d.members) ? d.members : Object.values(d.members || {});
+    }
+    let leader = members.find(m => String(m.position || '').trim().toLowerCase() === 'leader');
+    if (!leader) {
+      const b = await apiGet(`/v2/faction/${fid}/basic`);
+      const lid = Number(b && b.basic && b.basic.leader_id);
+      leader = members.find(m => Number(m.id) === lid) || (lid ? { id: lid, name: `#${lid}`, level: null } : null);
+    }
+    if (!leader) throw new ApiSkipError('no leader found');
+    const stats = await statsAt(Number(leader.id), Math.floor(Date.now() / 1000));
+    leaderCache[fid] = {
+      id: Number(leader.id),
+      name: leader.name,
+      level: leader.level === null || leader.level === undefined ? null : Number(leader.level),
+      networth: stats.networth === undefined ? null : stats.networth,
+      ts: Date.now()
+    };
+    saveLeaders();
+    return leaderCache[fid];
+  }
+
+  /** Reasons the faction's leader is above the warning limits ([] if not, or unknown). */
+  function leaderWarnings(fid) {
+    const l = leaderCache[fid];
+    if (!l) return [];
+    const out = [];
+    const lvl = Number(settings.leaderWarnLevel) || 0;
+    const nw = Number(settings.leaderWarnNetworth) || 0;
+    if (lvl > 0 && l.level !== null && l.level > lvl) out.push(`level ${l.level}`);
+    if (nw > 0 && l.networth !== null && l.networth > nw) out.push(`networth $${formatCompactNumber(l.networth)}`);
+    return out;
+  }
+
+  /** "Check leader" button on a card: fills the cache for that faction. */
+  async function checkLeaderNow(fid, btn) {
+    if (!hasAnyKey()) { openKeysPanel(); showToast('Add an API key first.'); return; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
+    try {
+      await ensureKeyOwners();
+      delete leaderCache[fid];
+      const l = await ensureLeader(Number(fid));
+      addLog(`Leader of faction ${fid}: ${l.name} [${l.id}], level ${l.level ?? '?'}, networth ${l.networth === null ? '?' : formatCompactNumber(l.networth)}.`, 'info');
+    } catch (e) {
+      showToast(`Could not check the leader: ${e.message}`);
+    }
+    renderTabContent();
+  }
+
   /** One faction: cap check -> members -> free filters -> shuffled stats checks until the cap is reached. */
   async function scanFaction(f, ctx, cont) {
     const cap = factionCap();
@@ -1090,7 +1170,21 @@
       if (cap > 0 && used >= cap) break;
       checked++;
       updateStatusBanner(`${tag}: checking ${checked}/${pool.length} | Targets this session: ${session.found}`, 'info');
-      if (await checkMember(m, f, ctx)) { used++; found++; }
+      if (await checkMember(m, f, ctx)) {
+        used++;
+        found++;
+        if (found === 1 && !leaderFresh(f.id)) {
+          try {
+            const l = await ensureLeader(f.id, members);
+            const warn = leaderWarnings(f.id);
+            if (warn.length) addLog(`Warning: ${f.name}'s leader ${l.name} [${l.id}] has ${warn.join(' and ')}.`, 'warning');
+            renderCandidatesList();
+          } catch (err) {
+            if (err instanceof ApiFatalError) throw err;
+            addLog(`${f.name}: couldn't check the leader (${err.message}); use "Check leader" on the card.`, 'warning');
+          }
+        }
+      }
     }
     session.factions++;
     markFactionDone(f.id, found);
@@ -1357,12 +1451,14 @@
     if (!targets.length) { showToast('No targets to export.'); return; }
     const headers = ['ID', 'Name', 'Level', 'Faction_ID', 'Faction', 'Faction_Rank', 'Faction_Respect', 'Position', 'Days_In_Faction',
       'Last_Action', 'Snapshot_Min_Per_Day', 'Period_Days', 'Networth', 'Xanax_Per_Day', 'Play_Min_Per_Day', 'Travels_Per_Day',
-      'Travel_Hours_Per_Day', 'Found', 'Notes'];
+      'Travel_Hours_Per_Day', 'Found', 'Leader_ID', 'Leader', 'Leader_Level', 'Leader_Networth', 'Leader_Warning', 'Notes'];
     const rows = targets.map(t => [
       t.id, t.name, t.level, t.factionId, t.factionName, t.factionRank, t.factionRespect, t.position, t.daysInFaction,
       t.lastActionTs ? new Date(t.lastActionTs).toISOString() : '', t.snapshotMinPerDay == null ? '' : fmt(t.snapshotMinPerDay, 0),
       t.periodDays, t.networth, fmt(t.xanPerDay, 2), fmt(t.playMinPerDay, 0), fmt(t.travelsPerDay, 2), fmt(t.travelHoursPerDay, 2),
-      new Date(t.foundAt).toISOString(), t.notes || ''
+      new Date(t.foundAt).toISOString(),
+      ...(l => [l.id || '', l.name || '', l.level ?? '', l.networth ?? '', leaderWarnings(t.factionId).join('; ')])(leaderCache[t.factionId] || {}),
+      t.notes || ''
     ].map(csvCell).join(','));
     downloadText(`a1ry_faction_targets_${new Date().toISOString().slice(0, 10)}.csv`, [headers.join(','), ...rows].join('\n'), 'text/csv');
     showToast('Exported targets to CSV.');
@@ -2149,6 +2245,17 @@
     }
     .afr-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0; }
     .afr-muted { color: #64748b; }
+    .afr-card.afr-card-warn { border-color: #dc2626; box-shadow: 0 0 0 1px rgba(220, 38, 38, 0.45); }
+    .afr-card.afr-card-warn:hover { border-color: #f87171; }
+    .afr-leader-warn {
+      background: rgba(220, 38, 38, 0.16); border: 1px solid #dc2626; color: #fecaca; border-radius: 4px;
+      padding: 4px 6px; font-size: 11px; font-weight: 700; line-height: 1.4;
+    }
+    .afr-leader-warn span { font-weight: 400; color: #fca5a5; }
+    .afr-leader-warn a { color: #fff; text-decoration: underline; }
+    .afr-leader-line { font-size: 10px; color: #94a3b8; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .afr-leader-line a { color: #cbd5e1; text-decoration: none; }
+    .afr-leader-line a:hover { text-decoration: underline; }
   `;
 
   // =========================================================================
@@ -2299,6 +2406,10 @@
               <label>Recheck after</label>
               <div style="display:flex; gap:4px; align-items:center;">${field('recheckDays', 'num', 'min="0" class="afr-num" title="Players who failed the activity checks (or were dismissed) are skipped this long"')}<span class="afr-unit">days</span></div>
             </div>
+            <div class="afr-input-group">
+              <label title="Cards get a warning banner when the target's faction leader is above either limit (0 = off)">Warn if Leader Lvl &gt; / NW &gt;</label>
+              <div style="display:flex; gap:4px; align-items:center;">${field('leaderWarnLevel', 'num', 'min="0" class="afr-num" title="Leader level; 0 = off"')}${field('leaderWarnNetworth', 'money', 'style="width:64px;" title="Leader networth, e.g. 15b; 0 = off"')}</div>
+            </div>
           </div>
 
           <div class="afr-deck-subrow">
@@ -2436,6 +2547,7 @@
         }
         saveSettings();
         syncDeckInputs();
+        if (key === 'leaderWarnLevel' || key === 'leaderWarnNetworth') renderTabContent();
         if (SELECTION_KEYS.includes(key)) onSelectionChanged();
         else updateSelectionSummary();
       });
@@ -2784,12 +2896,14 @@
       <div class="afr-subpanel-note">
         Faction HoF: ${hofCache && hofCache.factions ? `${hofCache.factions.length} factions, loaded ${formatRelativeTime(hofCache.fetchedAt).toLowerCase()}` : 'not loaded'}.<br>
         Snapshot playtime: ${snap && snap.key ? `${escapeHtml(snap.oldDate)} → ${escapeHtml(snap.nowDate)} (${Number(snap.days)} days)` : 'not downloaded yet'}.<br>
-        Checked players (failed the activity checks or dismissed, skipped for ${Number(settings.recheckDays) || 0} days): ${nChecked}.
+        Checked players (failed the activity checks or dismissed, skipped for ${Number(settings.recheckDays) || 0} days): ${nChecked}.<br>
+        Faction leaders (level / networth for the warning, refreshed after 3 days): ${Object.keys(leaderCache).length}.
       </div>
       <div class="afr-row">
         <button class="afr-btn afr-btn-secondary" id="afr-data-hof">Reload HoF</button>
         <button class="afr-btn afr-btn-secondary" id="afr-data-snap">Forget snapshot</button>
         <button class="afr-btn afr-btn-secondary" id="afr-data-checked">Forget checked players</button>
+        <button class="afr-btn afr-btn-secondary" id="afr-data-leaders">Forget leaders</button>
       </div>`;
     const $ = id => document.getElementById(id);
     $('afr-data-export').addEventListener('click', exportBackup);
@@ -2803,6 +2917,13 @@
       GM_setValue(KEYS.SNAPSHOT, null);
       snapshotMem = null;
       showToast('Snapshot forgotten; the next scan downloads it again.');
+      openDataPanel();
+    });
+    $('afr-data-leaders').addEventListener('click', () => {
+      leaderCache = {};
+      saveLeaders();
+      renderTabContent();
+      showToast('Leader cache cleared; leaders are checked again as targets are found.');
       openDataPanel();
     });
     $('afr-data-checked').addEventListener('click', () => {
@@ -2855,6 +2976,23 @@
     return !searchQuery || values.some(v => v !== null && v !== undefined && String(v).toLowerCase().includes(searchQuery));
   }
 
+  /** Top of a card: a red banner if the faction leader is above a limit, else a quiet leader line. */
+  function leaderHtml(fid) {
+    const l = leaderCache[fid];
+    if (!l) {
+      return `<div class="afr-leader-line"><span class="afr-muted">Leader not checked</span>
+        <button class="afr-btn-tiny" data-check-leader="${Number(fid)}" title="2–3 API calls">Check leader</button></div>`;
+    }
+    const link = `<a href="https://www.torn.com/profiles.php?XID=${Number(l.id)}" target="_blank">${escapeHtml(l.name || '#' + l.id)}</a>`;
+    const facts = `Lvl ${l.level ?? '?'} · NW $${l.networth === null ? '?' : formatCompactNumber(l.networth)}`;
+    const warn = leaderWarnings(fid);
+    if (warn.length) {
+      return `<div class="afr-leader-warn" title="Leader checked ${formatRelativeTime(l.ts).toLowerCase()}">
+        ⚠ Strong leader: ${link} · ${facts}<br><span>${escapeHtml(warn.join(' and '))} above your limit — careful before contacting.</span></div>`;
+    }
+    return `<div class="afr-leader-line" title="Leader checked ${formatRelativeTime(l.ts).toLowerCase()}">Leader ${link} · ${facts}</div>`;
+  }
+
   function renderCandidatesList() {
     const container = document.getElementById('afr-tab-content');
     if (!container || activeTab !== 'active') return;
@@ -2879,7 +3017,8 @@
         ? `<span class="afr-pill afr-pill-recontact" title="Contacted before">Follow-up · last ${formatRelativeTime(t.previousContactedAt)}</span>` : '';
       const used = factionUsage(t.factionId, usage);
       html += `
-        <div class="afr-card" data-id="${Number(t.id)}">
+        <div class="afr-card${leaderWarnings(t.factionId).length ? ' afr-card-warn' : ''}" data-id="${Number(t.id)}">
+          ${leaderHtml(t.factionId)}
           <div class="afr-card-top">
             <div class="afr-card-user">
               <a href="https://www.torn.com/profiles.php?XID=${Number(t.id)}" target="_blank" class="afr-card-name">${escapeHtml(t.name)}</a>
@@ -2921,6 +3060,10 @@
     }
     html += '</div>';
     container.innerHTML = html;
+
+    container.querySelectorAll('[data-check-leader]').forEach(btn => {
+      btn.addEventListener('click', e => { e.stopPropagation(); checkLeaderNow(btn.dataset.checkLeader, btn); });
+    });
 
     container.querySelectorAll('[data-act]').forEach(btn => {
       btn.addEventListener('click', e => {
